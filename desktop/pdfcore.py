@@ -1,5 +1,6 @@
 """Core PDF logic for PDF Merger Pro (desktop)."""
 import io
+import os
 import numpy as np
 import pymupdf
 from PIL import Image
@@ -16,27 +17,64 @@ class PdfError(Exception):
     pass
 
 
+def _rasterize_into(out, src, dpi=150):
+    """Last resort for damaged PDFs: copy every page as an image so nothing is lost."""
+    for page in src:
+        r = page.rect
+        pix = page.get_pixmap(dpi=dpi)
+        newp = out.new_page(-1, width=r.width, height=r.height)
+        newp.insert_image(newp.rect, pixmap=pix)
+
+
+def _add_file(out, src):
+    """Append all pages of src to out. Returns 'ok', 'repaired' or 'image'."""
+    start = out.page_count
+    attempts = (
+        lambda: out.insert_pdf(src),
+        lambda: out.insert_pdf(src, links=False, annots=False),
+        lambda: out.insert_pdf(pymupdf.open("pdf", src.tobytes(garbage=4, clean=True, deflate=True)),
+                               links=False, annots=False),
+    )
+    for n, attempt in enumerate(attempts):
+        try:
+            attempt()
+            return "ok" if n == 0 else "repaired"
+        except Exception:
+            if out.page_count > start:
+                out.delete_pages(start, out.page_count - 1)
+    _rasterize_into(out, src)
+    return "image"
+
+
 def merge_pdfs(paths, blank_for_odd=True, progress=None):
-    """Merge PDFs in order. Odd-page PDFs get one blank white page at the end."""
+    """Merge PDFs in order. Odd-page PDFs get one blank white page at the end.
+    Returns (document, notes) where notes lists files that needed repair."""
     out = pymupdf.open()
+    notes = []
     for i, p in enumerate(paths):
+        name = os.path.basename(p)
         try:
             src = pymupdf.open(p)
         except Exception as e:
-            raise PdfError(f"Cannot open {p}: {e}")
+            raise PdfError(f"Cannot open {name}: {e}")
         with src:
             if src.needs_pass:
-                raise PdfError(f"This PDF is password protected: {p}")
+                raise PdfError(f"This PDF is password protected: {name}")
             n = src.page_count
             if n == 0:
                 continue
-            out.insert_pdf(src)
+            try:
+                result = _add_file(out, src)
+            except Exception as e:
+                raise PdfError(f"Could not read {name}: {e}")
+            if result != "ok":
+                notes.append(f"{name} ({'saved as images' if result == 'image' else 'repaired'})")
             if blank_for_odd and n % 2 == 1:
                 r = src[n - 1].rect
                 out.new_page(-1, width=r.width, height=r.height)
         if progress:
             progress((i + 1) / len(paths))
-    return out
+    return out, notes
 
 
 def _trim_dark_edges(v, gray, thr):
@@ -130,7 +168,7 @@ def build(paths, out_path, carbon_level=None, blank_for_odd=True, numbers=False,
     """Full pipeline. carbon_level=None -> plain merge."""
     def stage(a, b):
         return (lambda f: progress(a + (b - a) * f)) if progress else None
-    doc = merge_pdfs(paths, blank_for_odd, stage(0.0, 0.3 if carbon_level else 0.8))
+    doc, notes = merge_pdfs(paths, blank_for_odd, stage(0.0, 0.3 if carbon_level else 0.8))
     if carbon_level:
         cleaned = clean_doc(doc, carbon_level, stage(0.3, 0.9))
         doc.close()
@@ -143,3 +181,4 @@ def build(paths, out_path, carbon_level=None, blank_for_odd=True, numbers=False,
     doc.close()
     if progress:
         progress(1.0)
+    return notes

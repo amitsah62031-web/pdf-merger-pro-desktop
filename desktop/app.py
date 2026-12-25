@@ -188,8 +188,8 @@ class App(tk.Tk):
 
         def worker():
             try:
-                pdfcore.build(files, out, level, blank, numbers, lambda f: self.q.put(("p", f)))
-                self.q.put(("done", out))
+                notes = pdfcore.build(files, out, level, blank, numbers, lambda f: self.q.put(("p", f)))
+                self.q.put(("done", (out, notes)))
             except pdfcore.PdfError as e:
                 self.q.put(("err", str(e)))
             except Exception as e:  # noqa
@@ -204,9 +204,13 @@ class App(tk.Tk):
                 if kind == "p":
                     self.progress["value"] = val * 100
                 elif kind == "done":
-                    self.last_out = val
+                    path, notes = val
+                    self.last_out = path
                     self.progress["value"] = 100
-                    self.status.configure(text=f"Saved successfully ✓\n{val}")
+                    msg = f"Saved successfully ✓\n{path}"
+                    if notes:
+                        msg += "\nNote: some damaged PDFs were fixed automatically: " + ", ".join(notes)
+                    self.status.configure(text=msg)
                     self.open_btn.pack(anchor="w", padx=12, pady=6)
                     self.set_busy(False)
                 elif kind == "err":
