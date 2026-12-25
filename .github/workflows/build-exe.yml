@@ -1,0 +1,20 @@
+name: Build Windows EXE
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'desktop/**'
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r desktop/requirements.txt
+      - run: pyinstaller --onefile --windowed --collect-all pymupdf --name PDFMergerPro --icon desktop/icon.ico desktop/app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDFMergerPro-Windows
+          path: dist/PDFMergerPro.exe
