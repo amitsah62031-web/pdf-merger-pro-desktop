@@ -305,3 +305,35 @@ class Session:
     def set_support(self, phone, whatsapp, email):
         _request("PATCH", f"{FS}/config/support", {"fields": {
             "phone": _s(phone.strip()), "whatsapp": _s(whatsapp.strip()), "email": _s(email.strip())}}, self.token())
+
+    # ---------- notifications ----------
+    def check_events(self, seen):
+        """Find new things worth a popup. `seen` is a dict that is updated in place (and should be saved).
+        Admin -> new pending recharge requests. User -> recharge requests that were approved/rejected."""
+        events = []
+        if self.is_admin():
+            rows = self.pending_topups()
+            known = set(seen.get("admin", []))
+            events = [{"type": "request", "row": r} for r in rows if r["id"] not in known]
+            seen["admin"] = [r["id"] for r in rows]
+        else:
+            rows = [r for r in self.my_topups() if r["status"] != "pending"]
+            keys = [f"{r['utr']}:{r['status']}" for r in rows]
+            if "user" not in seen:  # first run: do not announce old requests
+                seen["user"] = keys
+            else:
+                known = set(seen["user"])
+                events = [{"type": "result", "row": r} for r, k in zip(rows, keys) if k not in known]
+                seen["user"] = sorted(known | set(keys))
+        return events
+
+    # ---------- desktop update (set by admin) ----------
+    def desktop_update(self):
+        f = self._config("desktopUpdate")
+        return {"version": int(_get(f, "version", 0) or 0), "url": _get(f, "url"),
+                "mandatory": bool(_get(f, "mandatory", False)), "message": _get(f, "message")}
+
+    def set_desktop_update(self, version, url, mandatory, message):
+        _request("PATCH", f"{FS}/config/desktopUpdate", {"fields": {
+            "version": _i(version), "url": _s(url.strip()),
+            "mandatory": {"booleanValue": bool(mandatory)}, "message": _s(message.strip())}}, self.token())

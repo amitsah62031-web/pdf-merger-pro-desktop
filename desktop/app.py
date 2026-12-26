@@ -17,8 +17,10 @@ from PIL import ImageTk
 import backend
 import fbconfig
 import pdfcore
+from appversion import VERSION
 
 SETTINGS = os.path.join(os.path.expanduser("~"), ".pdfmergerpro.json")
+SEEN_FILE = os.path.join(os.path.expanduser("~"), ".pdfmergerpro_seen.json")
 
 
 def load_settings():
@@ -36,6 +38,39 @@ def open_file(path):
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
+
+
+def load_seen():
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_seen(d):
+    try:
+        with open(SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except Exception:
+        pass
+
+
+def beep():
+    try:
+        import winsound
+        winsound.MessageBeep()
+    except Exception:
+        pass
+
+
+def direct_link(url):
+    """Turn a Google Drive share link into a direct download link."""
+    import re
+    m = re.search(r"/file/d/([^/?]+)", url) or re.search(r"[?&]id=([^&]+)", url)
+    if "drive.google.com" in url and m:
+        return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+    return url
 
 
 def fmt_time(ms):
@@ -64,11 +99,15 @@ class App(tk.Tk):
             v.trace_add("write", self.persist)
         self.login_frame = ttk.Frame(self)
         self.main_frame = ttk.Frame(self)
+        self.update_frame = ttk.Frame(self)
+        self.notify_busy = False
+        self.update_checked = False
         self.build_login()
         self.build_main()
         self.refresh_level_state()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self.poll)
+        self.after(60000, self.notify_tick)
         self.show_login()
         if not backend.configured():
             self.login_msg.configure(text="Setup required: paste your Firebase Web API Key in fbconfig.py and rebuild.")
@@ -128,6 +167,7 @@ class App(tk.Tk):
 
     def show_login(self):
         self.main_frame.pack_forget()
+        self.update_frame.pack_forget()
         self.login_frame.pack(fill="both", expand=True)
 
     def show_main(self):
@@ -140,6 +180,129 @@ class App(tk.Tk):
         else:
             self.admin_btn.pack_forget()
         self.refresh_wallet()
+        self.notify_now()
+        if not self.update_checked:
+            self.update_checked = True
+            self.run_async(self.s.desktop_update, self.on_update_info, lambda e: None)
+
+    # ---------- update + notifications ----------
+    def on_update_info(self, info):
+        if not info or not info.get("url") or int(info.get("version", 0)) <= VERSION:
+            return
+        if info.get("mandatory") and not self.s.is_admin():
+            self.show_update_block(info)
+            return
+        text = (info.get("message") or "A new version of PDF Merger Pro is available.") + "\n\nOpen the download page now?"
+        if messagebox.askyesno("Update available", text):
+            webbrowser.open(direct_link(info["url"]))
+
+    def show_update_block(self, info):
+        self.main_frame.pack_forget()
+        for w in self.update_frame.winfo_children():
+            w.destroy()
+        box = ttk.Frame(self.update_frame)
+        box.place(relx=0.5, rely=0.45, anchor="center")
+        ttk.Label(box, text="Update required", font=("Segoe UI", 22, "bold")).pack(pady=6)
+        ttk.Label(box, text=info.get("message") or "A new version is available. Please update to continue.",
+                  wraplength=420, justify="center").pack(pady=6)
+        ttk.Button(box, text="Download update", command=lambda: webbrowser.open(direct_link(info["url"]))
+                   ).pack(fill="x", ipady=6, pady=6)
+        ttk.Label(box, text="Close this app, then run the new PDFMergerPro.exe you downloaded.",
+                  foreground="#555").pack(pady=4)
+        ttk.Button(box, text="Logout", command=self.logout).pack(pady=6)
+        self.update_frame.pack(fill="both", expand=True)
+
+    def notify_tick(self):
+        if self.s.uid and self.main_frame.winfo_ismapped():
+            self.notify_now()
+        self.after(60000, self.notify_tick)
+
+    def notify_now(self):
+        if self.notify_busy or not self.s.uid:
+            return
+        self.notify_busy = True
+        all_seen = load_seen()
+        mine = all_seen.setdefault(self.s.email.lower(), {})
+
+        def done(ev):
+            self.notify_busy = False
+            save_seen(all_seen)
+            self.show_events(ev)
+
+        def failed(e):
+            self.notify_busy = False
+
+        self.run_async(lambda: self.s.check_events(mine), done, failed)
+
+    def popup_window(self, title, size):
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.geometry(size)
+        win.attributes("-topmost", True)
+        win.lift()
+        return win
+
+    def show_events(self, events):
+        reqs = [e["row"] for e in events if e["type"] == "request"]
+        results = [e["row"] for e in events if e["type"] == "result"]
+        if reqs:
+            beep()
+            if len(reqs) <= 3:
+                for r in reqs:
+                    self.popup_request(r)
+            else:
+                self.popup_info("New recharge requests", f"{len(reqs)} new recharge requests are waiting.\nOpen Admin to approve or reject them.")
+        for r in results:
+            beep()
+            if r["status"] == "approved":
+                self.popup_info("Recharge approved ✓", f"₹{r['amount']} has been added to your wallet.")
+            else:
+                self.popup_info("Recharge rejected", f"Your ₹{r['amount']} request (UTR {r['utr']}) was rejected.\nPlease contact support.")
+        if results:
+            self.refresh_wallet()
+
+    def popup_info(self, title, text):
+        win = self.popup_window(title, "380x170")
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=title, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text=text, wraplength=340, justify="left").pack(anchor="w", pady=8)
+        ttk.Button(f, text="OK", command=win.destroy).pack(anchor="e")
+
+    def popup_request(self, row):
+        win = self.popup_window("New recharge request", "400x220")
+        f = ttk.Frame(win, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="📩 New recharge request", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(f, text=f"{row['email']}\n₹{row['amount']}    UTR {row['utr']}", justify="left").pack(anchor="w", pady=8)
+        status = tk.StringVar()
+        bar = ttk.Frame(f)
+        bar.pack(anchor="w")
+        buttons = []
+
+        def decide(approve):
+            for b in buttons:
+                b.configure(state="disabled")
+            status.set("Please wait...")
+
+            def ok(_):
+                status.set("Approved ✓" if approve else "Rejected")
+                win.after(1500, win.destroy)
+
+            def err(e):
+                status.set(f"Error: {e}")
+                for b in buttons:
+                    b.configure(state="normal")
+
+            self.run_async(lambda: self.s.decide(row, approve), ok, err)
+
+        for text, flag in (("Approve", True), ("Reject", False)):
+            b = ttk.Button(bar, text=text, command=lambda flag=flag: decide(flag))
+            b.pack(side="left", padx=(0, 6))
+            buttons.append(b)
+        ttk.Label(f, textvariable=status, foreground="#1b5e20", wraplength=360).pack(anchor="w", pady=8)
+        ttk.Label(f, text="Tap Approve only after matching the UTR in your bank/UPI app.", foreground="#555",
+                  wraplength=360).pack(anchor="w")
 
     def after_resume(self, ok):
         if ok:
@@ -668,6 +831,46 @@ class App(tk.Tk):
         ttk.Button(t3, text="Save UPI ID", command=save_upi).pack(anchor="w")
         ttk.Label(t3, textvariable=res3, foreground="#1b5e20").pack(anchor="w", pady=6)
         self.run_async(self.s.upi, upi_var.set, lambda e: None)
+
+        # --- desktop update ---
+        t4 = ttk.Frame(nb, padding=10)
+        nb.add(t4, text="Desktop update")
+        ttk.Label(t4, text=f"This app's version number: {VERSION}", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(t4, text="Latest version number (the # of the newest 'Build Windows EXE' run on GitHub)").pack(anchor="w", pady=(8, 0))
+        ver, url4, mand = tk.StringVar(), tk.StringVar(), tk.BooleanVar()
+        ver.trace_add("write", lambda *_: ver.set("".join(c for c in ver.get() if c.isdigit())[:9]))
+        ttk.Entry(t4, textvariable=ver, width=12).pack(anchor="w", pady=4)
+        ttk.Label(t4, text="Download link of the new .exe (Google Drive share link etc.)").pack(anchor="w")
+        ttk.Entry(t4, textvariable=url4, width=70).pack(anchor="w", pady=4)
+        ttk.Checkbutton(t4, text="Mandatory update (users cannot use the app until they update)",
+                        variable=mand).pack(anchor="w", pady=4)
+        ttk.Label(t4, text="Message for users (optional)").pack(anchor="w")
+        msg_txt = tk.Text(t4, height=3, width=70, wrap="word")
+        msg_txt.pack(anchor="w", pady=4)
+        res4 = tk.StringVar()
+
+        def save_update():
+            if not ver.get() or not url4.get().strip().startswith("http"):
+                res4.set("Enter the version number and a valid http link.")
+                return
+            res4.set("Saving...")
+            self.run_async(lambda: self.s.set_desktop_update(int(ver.get()), url4.get(), mand.get(),
+                                                             msg_txt.get("1.0", "end")),
+                           lambda _: res4.set("Update info saved ✓"), lambda e: res4.set(f"Error: {e}"))
+
+        ttk.Button(t4, text="Save", command=save_update).pack(anchor="w", pady=6)
+        ttk.Label(t4, textvariable=res4, foreground="#1b5e20").pack(anchor="w")
+        ttk.Label(t4, text="Admin accounts are never blocked by a mandatory update. "
+                           "To remove an update notice, set the version number equal to the installed version.",
+                  wraplength=640, foreground="#555").pack(anchor="w", pady=6)
+
+        def fill4(d):
+            ver.set(str(d["version"]) if d["version"] else "")
+            url4.set(d["url"])
+            mand.set(d["mandatory"])
+            msg_txt.insert("1.0", d["message"])
+
+        self.run_async(self.s.desktop_update, fill4, lambda e: res4.set(f"Error: {e}"))
 
 
 if __name__ == "__main__":
